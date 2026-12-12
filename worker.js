@@ -2721,7 +2721,7 @@ go('home');
 </body></html>`;
 
 // ================= Retention cleanup =================
-// Configure a daily Cron Trigger (0 3 * * *) in Cloudflare Workers (UTC).
+// Cron triggers needed in Cloudflare Workers (UTC): "* * * * *" (broadcast + reminders) and "0 */2 * * *" (retention notices + cleanup).
 // Only message content/metadata and per-message flags are deleted. User profiles,
 // Telegram IDs, usernames, personal links, link settings, threads, preferences,
 // notification settings and access permissions are intentionally preserved.
@@ -2742,6 +2742,9 @@ async function sendRetentionNotices(env, stamp) {
   await ensureRetentionNoticeTable(env);
   const reminderCutoff = stamp - 18 * 24 * 60 * 60;
   const deleteCutoff = stamp - 19 * 24 * 60 * 60;
+
+  // فقط گفتگوهایی که هنوز اعلان نگرفته‌اند (یک query، بدون چک جدا برای هرکدام).
+  // سقف ۸ گفتگو در هر اجرا تا همیشه زیر سقف درخواست‌های پلن رایگان بماند.
   const eligible = await env.DB.prepare(`
     SELECT DISTINCT t.id AS thread_id, l.owner_id AS owner_id,
       t.sender_tg_id AS sender_id,
@@ -2750,34 +2753,40 @@ async function sendRetentionNotices(env, stamp) {
     JOIN threads t ON t.id = m.thread_id
     JOIN links l ON l.id = t.link_id
     WHERE m.created_at <= ? AND m.created_at > ?
+      AND (
+        NOT EXISTS (SELECT 1 FROM alex_anon_retention_notices n
+          WHERE n.thread_id = t.id AND n.tg_id = CAST(l.owner_id AS TEXT)
+            AND n.retention_bucket = CAST(m.created_at / 604800 AS INTEGER))
+        OR NOT EXISTS (SELECT 1 FROM alex_anon_retention_notices n
+          WHERE n.thread_id = t.id AND n.tg_id = CAST(t.sender_tg_id AS TEXT)
+            AND n.retention_bucket = CAST(m.created_at / 604800 AS INTEGER))
+      )
     ORDER BY t.id
-    LIMIT 1000
+    LIMIT 8
   `).bind(reminderCutoff, deleteCutoff).all();
 
+  // اعلان حذف خودکار همیشه به فارسی ارسال می‌شود
+  const lang = "fa";
   for (const item of eligible.results || []) {
     const recipients = new Set([String(item.owner_id), String(item.sender_id)]);
     for (const recipient of recipients) {
-      const already = await env.DB.prepare(`SELECT 1 FROM alex_anon_retention_notices
-        WHERE thread_id = ? AND tg_id = ? AND retention_bucket = ? LIMIT 1`)
-        .bind(item.thread_id, recipient, item.retention_bucket).first();
-      if (already) continue;
-      // اعلان حذف خودکار همیشه به فارسی ارسال می‌شود
-      const lang = "fa";
-      const result = await send(env, Number(recipient), t(lang, "retentionNotice"), {
+      await send(env, Number(recipient), t(lang, "retentionNotice"), {
         reply_markup: appButton(env, lang),
       });
-      if (result?.ok) {
-        await env.DB.prepare(`INSERT OR IGNORE INTO alex_anon_retention_notices
-          (thread_id, tg_id, retention_bucket, notified_at) VALUES (?, ?, ?, ?)`)
-          .bind(item.thread_id, recipient, item.retention_bucket, stamp).run();
-      }
+      // حتی اگر تلگرام رد کند (مثلاً ربات بلاک شده) ثبت می‌شود تا هر ۲ ساعت دوباره تلاش نشود
+      await env.DB.prepare(`INSERT OR IGNORE INTO alex_anon_retention_notices
+        (thread_id, tg_id, retention_bucket, notified_at) VALUES (?, ?, ?, ?)`)
+        .bind(item.thread_id, recipient, item.retention_bucket, stamp).run();
     }
   }
 }
 
 async function cleanupExpiredMessages(env) {
   const stamp = now();
-  await sendRetentionNotices(env, stamp);
+  // اول اعلان (با سقف کوچک و محافظ خطا)، سپس حذف؛ خطای اعلان هرگز جلوی حذف را نمی‌گیرد
+  try { await sendRetentionNotices(env, stamp); }
+  catch (e) { console.error("retention notices failed", e); }
+
   const cutoff = stamp - 19 * 24 * 60 * 60;
 
   // Remove per-user saved/pinned flags before deleting their message rows.
