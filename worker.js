@@ -1,6 +1,6 @@
 // worker.js — Alex Anon: bot + mini app + admin panel (single file)
 // نسخه کم‌مصرف: حداقل ریکوئست روی Cloudflare
-
+//
 const dict = {
   en: {
     welcome: "Hey! 🐰 Create your personal anonymous link. Send me the first message people will see when they open it.",
@@ -2721,30 +2721,16 @@ go('home');
 </body></html>`;
 
 // ================= Retention cleanup =================
-// Cron triggers needed in Cloudflare Workers (UTC): "* * * * *" (broadcast + reminders) and "0 */2 * * *" (retention notices + cleanup).
+// Configure a daily Cron Trigger (0 3 * * *) in Cloudflare Workers (UTC).
 // Only message content/metadata and per-message flags are deleted. User profiles,
 // Telegram IDs, usernames, personal links, link settings, threads, preferences,
 // notification settings and access permissions are intentionally preserved.
-let retentionNoticeTableReady = false;
-async function ensureRetentionNoticeTable(env) {
-  if (retentionNoticeTableReady) return;
-  await env.DB.prepare(`CREATE TABLE IF NOT EXISTS alex_anon_retention_notices (
-    thread_id TEXT NOT NULL,
-    tg_id TEXT NOT NULL,
-    retention_bucket INTEGER NOT NULL,
-    notified_at INTEGER NOT NULL,
-    PRIMARY KEY (thread_id, tg_id, retention_bucket)
-  )`).run();
-  retentionNoticeTableReady = true;
-}
-
 async function sendRetentionNotices(env, stamp) {
   await ensureRetentionNoticeTable(env);
   const reminderCutoff = stamp - 18 * 24 * 60 * 60;
   const deleteCutoff = stamp - 19 * 24 * 60 * 60;
 
-  // فقط گفتگوهایی که هنوز اعلان نگرفته‌اند (یک query، بدون چک جدا برای هرکدام).
-  // سقف ۸ گفتگو در هر اجرا تا همیشه زیر سقف درخواست‌های پلن رایگان بماند.
+  // فقط گفتگوهایی که هنوز اعلان نگرفته‌اند (یک query، بدون چک جدا برای هرکدام)
   const eligible = await env.DB.prepare(`
     SELECT DISTINCT t.id AS thread_id, l.owner_id AS owner_id,
       t.sender_tg_id AS sender_id,
@@ -2765,15 +2751,13 @@ async function sendRetentionNotices(env, stamp) {
     LIMIT 8
   `).bind(reminderCutoff, deleteCutoff).all();
 
-  // اعلان حذف خودکار همیشه به فارسی ارسال می‌شود
   const lang = "fa";
   for (const item of eligible.results || []) {
-    const recipients = new Set([String(item.owner_id), String(item.sender_id)]);
-    for (const recipient of recipients) {
-      await send(env, Number(recipient), t(lang, "retentionNotice"), {
+    for (const recipient of new Set([String(item.owner_id), String(item.sender_id)])) {
+      const result = await send(env, Number(recipient), t(lang, "retentionNotice"), {
         reply_markup: appButton(env, lang),
       });
-      // حتی اگر تلگرام رد کند (مثلاً ربات بلاک شده) ثبت می‌شود تا هر ۲ ساعت دوباره تلاش نشود
+      // حتی اگر تلگرام رد کند (مثلاً ربات بلاک شده)، ثبت می‌شود تا هر ۲ ساعت دوباره تلاش نشود
       await env.DB.prepare(`INSERT OR IGNORE INTO alex_anon_retention_notices
         (thread_id, tg_id, retention_bucket, notified_at) VALUES (?, ?, ?, ?)`)
         .bind(item.thread_id, recipient, item.retention_bucket, stamp).run();
@@ -2788,16 +2772,10 @@ async function cleanupExpiredMessages(env) {
   catch (e) { console.error("retention notices failed", e); }
 
   const cutoff = stamp - 19 * 24 * 60 * 60;
-
-  // Remove per-user saved/pinned flags before deleting their message rows.
   await env.DB.prepare(`DELETE FROM alex_anon_message_flags WHERE message_id IN
     (SELECT id FROM messages WHERE created_at <= ?)`).bind(cutoff).run();
-
-  // Delete only conversation messages (text and media references). Do NOT delete
-  // users, links, threads, Telegram IDs/usernames, or user preferences/settings.
   await env.DB.prepare("DELETE FROM messages WHERE created_at <= ?").bind(cutoff).run();
 
-  // پاک‌سازی لاگ ادمین (۹۰ روز) و رکوردهای یادآوری (۳۰ روز)
   try {
     await ensureFeatureTables(env);
     await env.DB.prepare("DELETE FROM alex_anon_admin_log WHERE created_at <= ?").bind(stamp - 90 * 24 * 60 * 60).run();
